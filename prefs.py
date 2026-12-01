@@ -22,6 +22,8 @@ class Prefs(Gtk.Window):
         self._scale("Spectrum ring", "visualizer", 0, 1, 0.05, "{:.0%}", float)
         self._scale("Beat pulse", "pulse", 0, 1, 0.05, "{:.0%}", float)
         self._scale("Sync offset", "sync_offset", -100, 400, 5, "{:+.0f} ms", int)
+        self._scale("Lyrics opacity", "lyrics_opacity", 0.2, 1, 0.05, "{:.0%}", float)
+        self._scale("Lyrics lines", "lyrics_rows", 2, 15, 1, "{:.0f}", int)
         self._combo("Pulse follows", "follow", [("hits", "Hits (drums, accents)"),
                                                 ("notes", "Every note of the lead")])
         self._combo("Record", "style", [("picture", "Picture disc"),
@@ -31,6 +33,8 @@ class Prefs(Gtk.Window):
         self._combo("Sits", "layer", [("top", "Above windows"), ("bottom", "On the desktop")])
         self._switch("Vocals first", "vocals_first")
         self._switch("Tonearm", "tonearm")
+        self._switch("Lyrics", "lyrics")
+        self._switch("Lyrics background", "lyrics_background")
         self._switch("Hide while no music app is open", "hide_when_closed")
 
         names = [(name, name) for name in config.presets()] + [("Custom", "Custom")]

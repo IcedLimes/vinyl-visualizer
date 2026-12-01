@@ -13,6 +13,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 
 try:
@@ -33,12 +34,16 @@ except (ImportError, ValueError):  # no gtk-layer-shell: it runs as a borderless
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 import hypr  # noqa: E402
+import lyrics  # noqa: E402
 import settings as config  # noqa: E402
 from audio import Analyzer, Capture, display_delay  # noqa: E402
-from disc import ARM_REST, PULSE_MAX, Disc, Layout, View, arm_angle  # noqa: E402
+from disc import ARM_REST, PULSE_MAX, Layout, View, arm_angle  # noqa: E402
 from dock import Dock  # noqa: E402
+from lyrics_panel import (MAX_ROWS, MIN_ROWS, LyricsPanel, font_px as lyrics_px,  # noqa: E402
+                          panel_height)
 from prefs import Prefs  # noqa: E402
 from mpris import Player  # noqa: E402
+from offscreen import Offscreen  # noqa: E402
 
 APP_ID = "io.github.vinyl_visualizer"
 NAMESPACE = "vinyl-visualizer"  # layer-shell namespace, for Hyprland layer rules
@@ -125,12 +130,19 @@ class Overlay:
         self.settings = config.load()
         self.view = View()
         self.layout = None
-        self.disc = None
+        self.offscreen = None     # draws the record (see offscreen.py)
+        self.disc = None          # ...the record itself, once it can be drawn
         self.cover = None         # the current cover, kept so the GL side can be rebuilt
         self._new_cover = False   # a cover waiting to be uploaded at the next draw
         self.prefs = None
         self.speed = 0.0          # platter speed, rad/s
         self.info = 0.0           # track info opacity
+        self.live = 0.0           # 1 while the music app plays: the ring and pulse show
+        self.panel = LyricsPanel()  # lyrics under the record (with lyrics on)
+        self._lyrics_for = None   # the (title, artist) they were looked up for
+        self._size_goal = None    # scroll-resizing: the size, unrounded
+        self._center = None       # ...and the record's middle, unrounded (see _apply)
+        self._rows_goal = None    # scrolling on the lyrics: their number of lines, unrounded
         self.over_record = False
         self._holding = False     # takes the keyboard on demand (see _hold_pointer)
         self.over_center = False
@@ -193,14 +205,13 @@ class Overlay:
             win.set_accept_focus(False)  # clicks work, but keys stay with your window
             win.set_focus_on_map(False)
 
-        self.area = area = Gtk.GLArea(has_alpha=True)
-        area.set_required_version(3, 3)
+        self.area = area = Gtk.DrawingArea()
         area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
                         | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK
                         | Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
         area.connect("realize", self._realize)
         area.connect("unrealize", self._unrealize)
-        area.connect("render", self._render)
+        area.connect("draw", self._draw)
         area.connect("button-press-event", self._button_press)
         area.connect("button-release-event", self._button_release)
         area.connect("motion-notify-event", self._motion)
@@ -223,28 +234,36 @@ class Overlay:
         old = self.layout
         radius = s["size"] / 2
         text_height = 0 if s["track_info"] == "off" else round(_font_px(radius) * 2.9) + 6
-        self.layout = lay = Layout.for_record(s["size"], s["tonearm"], text_height)
+        panel = panel_height(radius, s["lyrics_rows"]) if s["lyrics"] else 0
+        self.layout = lay = Layout.for_record(s["size"], s["tonearm"], text_height, panel)
+        center = None
         if old and s["x"] is not None:  # keep the record's centre where it was on screen
-            s["x"] += round(old.cx - lay.cx)
-            s["y"] += round(old.cy - lay.cy)
+            center = (s["x"] + old.cx, s["y"] + old.cy)
+            if self._center and self._center[1] == (s["x"], s["y"]):
+                # placed by the last resize: carry on from its unrounded middle,
+                # so resizing back and forth doesn't make the record creep
+                center = self._center[0]
+            s["x"], s["y"] = round(center[0] - lay.cx), round(center[1] - lay.cy)
 
         self.area.set_size_request(lay.width, lay.height)
         self.window.resize(lay.width, lay.height)
         self.label.set_size_request(round(2.4 * lay.radius), -1)
         self.label.set_margin_start(max(0, round(lay.cx - 1.2 * lay.radius)))
-        self.label.set_margin_bottom(2)
+        self.label.set_margin_bottom(2 + lay.panel)
         if _layer_shell():
             # "top" is the overlay layer: Hyprland hides the top layer under a
             # fullscreen window (a game), which put the record behind it
             layer = GtkLayerShell.Layer.OVERLAY if s["layer"] == "top" else GtkLayerShell.Layer.BOTTOM
             GtkLayerShell.set_layer(self.window, layer)
         self._place()
+        self._center = (center, (s["x"], s["y"])) if center else None
 
         v = self.view
         v.dark, v.light, v.accent = (config.rgb(s[k]) for k in ("dark", "light", "accent"))
         v.ring = s["visualizer"]
         v.arm_show = 1.0 if s["tonearm"] else 0.0
         self._update_label()
+        self._look_up_lyrics()
         self.interactive = None  # redo the input region for the new size
 
     def _place(self, monitor=None):
@@ -283,10 +302,12 @@ class Overlay:
         return {"name": None, "x": geo.x, "y": geo.y, "width": geo.width, "height": geo.height}
 
     def _update_input(self):
-        """Only the record takes clicks; everything around it passes through.
-        While hidden, nothing does; while the menu is open, all of it does."""
+        """Only the record takes clicks, and the lyrics while they show;
+        everything around them passes through. While hidden, nothing does;
+        while the menu is open, all of it does."""
         interactive = self.view.opacity > 0.05
-        state = (interactive, self._menu_open)
+        lyrics = interactive and bool(self.layout.panel) and self.panel.alpha > 0.05
+        state = (interactive, self._menu_open, lyrics)
         if state == self.interactive:
             return
         self.interactive = state
@@ -296,6 +317,9 @@ class Overlay:
         elif interactive:
             reach = lay.radius * (1 + PULSE_MAX * self.settings["pulse"]) + 1  # room to swell
             region = _circle(lay.cx, lay.cy, reach)
+            if lyrics:
+                x, y, w, h = self._panel_box()
+                region.union(cairo.RectangleInt(round(x), round(y), round(w), round(h)))
         else:
             region = cairo.Region()
         self.window.input_shape_combine_region(region)
@@ -321,6 +345,7 @@ class Overlay:
             if key in config.DEFAULTS and config.valid(key, value):
                 self.settings[key] = value
         self.settings["size"] = max(MIN_SIZE, min(MAX_SIZE, int(self.settings["size"])))
+        self.settings["lyrics_rows"] = max(MIN_ROWS, min(MAX_ROWS, int(self.settings["lyrics_rows"])))
         self._apply()
         if self.prefs:
             self.prefs.sync()
@@ -379,42 +404,104 @@ class Overlay:
     def _on_track(self):
         self.capture.listen_to(self.player.source)  # it may be another app now
         self._update_label()
+        self._look_up_lyrics()
         self._run_at(FPS)
 
     def _on_cover(self, image):
-        # Uploaded at the next draw, where the GLArea's context is current: GL
-        # calls made here would land in whatever context GTK left current (its
-        # compositor's), which showed as a black square for a frame or two.
+        # Uploaded with the next frame, along with the rest of the drawing.
         self.cover = image
         self._new_cover = True
         self._run_at(FPS)
 
+    def _look_up_lyrics(self):
+        """With lyrics on, looks up the song's when another one starts."""
+        track = self.player.track
+        key = (track.title, track.artist) if self.settings["lyrics"] and track.title else None
+        if key == self._lyrics_for:
+            return
+        self._lyrics_for = key
+        self.panel.set_lines(None if key else ())  # None: keep the glass while looking
+        if key:
+            threading.Thread(target=self._find_lyrics, args=(key, track), daemon=True).start()
+
+    def _find_lyrics(self, key, track):  # runs on a worker thread
+        try:
+            found, failed = lyrics.find(track.title, track.artist, track.album, track.length), False
+        except Exception as e:  # offline, or LRCLib is down: none for now
+            print(f"vinyl: couldn't look up lyrics for {track.title!r}: {e}")
+            found, failed = (), True
+        GLib.idle_add(self._got_lyrics, key, found, failed)
+
+    def _got_lyrics(self, key, found, failed):
+        if key == self._lyrics_for:  # still the same song
+            self.panel.set_lines(found)
+            if failed:
+                self._lyrics_for = None  # try again at the next change (play, pause...)
+            self._run_at(FPS)
+        return GLib.SOURCE_REMOVE
+
     # ---- drawing -------------------------------------------------------
 
     def _realize(self, area):
-        area.make_current()
-        if area.get_error():
-            print("vinyl: no OpenGL:", area.get_error().message)
+        try:
+            self.offscreen = Offscreen(self.cover)
+        except Exception as e:
+            print(f"vinyl: no OpenGL, so the record can't be drawn: {e}")
             return
-        self.disc = Disc(_gl_context(), self.cover)
+        self.disc = self.offscreen.disc
         self._new_cover = False
 
     def _unrealize(self, area):
-        area.make_current()
-        if self.disc:
-            self.disc.release()
-            self.disc = None
+        if self.offscreen:
+            self.offscreen.release()
+            self.offscreen = self.disc = None
 
-    def _render(self, area, _context):
-        if self.disc:
+    def _paint(self):
+        """Draws the next frame off screen and has GTK show it."""
+        if self.offscreen:
             if self._new_cover:
                 self.disc.set_cover(self.cover)
                 self._new_cover = False
-            self.disc.ctx.detect_framebuffer().use()  # the GLArea's own framebuffer
-            scale = area.get_scale_factor()
-            size = (area.get_allocated_width() * scale, area.get_allocated_height() * scale)
-            self.disc.render(size, scale, self.layout, self.view)
-        return True
+            size, scale = self._record_px()
+            if min(size) > 0:
+                self.offscreen.render(size, scale, self.layout, self.view)
+        self.area.queue_draw()
+
+    def _record_px(self):
+        """The record's part of the overlay (all but the lyrics panel) in
+        device px, and device px per layout px."""
+        scale = self.area.get_scale_factor()
+        return (self.area.get_allocated_width() * scale,
+                (self.area.get_allocated_height() - self.layout.panel) * scale), scale
+
+    def _draw(self, _area, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        if self.offscreen:
+            size, scale = self._record_px()
+            if min(size) > 0 and self.offscreen.drawn_for != (size, self.layout):
+                # Resized since that frame was drawn (scrolling on the record,
+                # say): shown as it is, the record would jump out of place for
+                # a frame, or blink out. So this frame is drawn now, to match.
+                self.offscreen.render(size, scale, self.layout, self.view, wait=True)
+            if self.offscreen.image:
+                cr.set_source_surface(self.offscreen.image, 0, 0)
+                cr.paint()
+        lay, s = self.layout, self.settings
+        if lay.panel:
+            self.panel.draw(cr, self._panel_box(),
+                            lyrics_px(lay.radius), config.rgb(s["dark"]), config.rgb(s["light"]),
+                            self.view.opacity, glass=s["lyrics_background"],
+                            text_opacity=s["lyrics_opacity"])
+        return False
+
+    def _panel_box(self):
+        """The lyrics panel's area (x, y, w, h), centred under the record."""
+        lay = self.layout
+        half = min(lay.cx, lay.width - lay.cx)
+        return (lay.cx - half, lay.height - lay.panel, 2 * half, lay.panel)
 
     def _run_at(self, fps):
         if fps != self._fps:
@@ -455,23 +542,31 @@ class Overlay:
         self.analyzer.mode = self._follow()
         self.analyzer.vocals_first = s["vocals_first"]
         self.analyzer.process(self.capture, now, lookahead=delay > 0.06)
-        v.bands = self.analyzer.levels_at(now - delay)
-        v.scale = 1.0 + PULSE_MAX * s["pulse"] * self.analyzer.pulse_at(now - delay)
+        # Only while the music app plays: paused, any sound is someone else's
+        # (a video in the browser, say), unless it's set to hear everything.
+        listening = sp.playing or self.capture.source == "system"
+        self.live = _ease(self.live, 1.0 if listening else 0.0, dt, 0.2)
+        v.bands = self.analyzer.levels_at(now - delay) * self.live
+        v.scale = 1.0 + PULSE_MAX * s["pulse"] * self.analyzer.pulse_at(now - delay) * self.live
         if self.disc:
             self.disc.update(dt)
+        if s["lyrics"]:  # the line being heard: the player's position, less the output's delay
+            self.panel.update(sp.position - delay, dt)
 
         show_info = {"always": 1.0, "hover": float(self.over_record), "off": 0.0}[s["track_info"]]
         self.info = _ease(self.info, show_info, dt, 0.15)
         self.label.set_opacity(self.info * v.opacity)
         self._update_input()
         if not self._hidden:
-            self.area.queue_render()
+            self._paint()
 
         moving = any(abs(getattr(v, k) - goal) > 1e-3 for k, goal in targets.items())
         if self._glide:
             self._step_glide(now)
-        busy = (sp.playing or self.speed > 1e-3 or moving or not self.analyzer.quiet or self._glide
-                or abs(self.info - show_info) > 1e-3 or (self.disc and not self.disc.settled))
+        busy = (sp.playing or self.speed > 1e-3 or moving or self._glide
+                or (self.live > 1e-3 and not self.analyzer.quiet)
+                or abs(self.info - show_info) > 1e-3 or (self.disc and not self.disc.settled)
+                or (s["lyrics"] and not self.panel.settled))
         fps = FPS if busy and not self._hidden else IDLE_FPS
         if fps != self._fps:
             self._timer = 0
@@ -561,10 +656,15 @@ class Overlay:
         self._hold_pointer(self.over_record or bool(self._press))
         if self._press:
             self._drag(event)
+        # the lyric under the pointer pops out; clicking it plays from there
+        line = -1 if self._dragging else self.panel.line_at(event.x, event.y)
+        self.panel.hover = line
         if self._dragging:
             self._set_cursor("grabbing")
+        elif self.over_center or line >= 0:
+            self._set_cursor("pointer")
         else:
-            self._set_cursor("pointer" if self.over_center else "grab" if self.over_record else None)
+            self._set_cursor("grab" if self.over_record else None)
         self._run_at(FPS)
         return True
 
@@ -616,8 +716,11 @@ class Overlay:
 
     def _button_release(self, _area, event):
         if event.button == 1 and self._press:
+            line = self.panel.line_at(event.x, event.y)
             if self._press["moved"]:
                 self._drop()
+            elif line >= 0:  # a lyric: play from that line
+                self.player.seek(self.panel.lines[line].time)
             elif self.layout.reach(event.x, event.y) <= CENTER:
                 self.player.play_pause()
             self._press = None
@@ -756,6 +859,7 @@ class Overlay:
     def _leave(self, _area, _event):
         if not self._press:
             self.over_record = self.over_center = False
+            self.panel.hover = -1
             self._set_cursor(None)
             self._hold_pointer(False)
         return True
@@ -765,8 +869,22 @@ class Overlay:
             steps = -event.get_scroll_deltas()[2]
         else:
             steps = {Gdk.ScrollDirection.UP: 1, Gdk.ScrollDirection.DOWN: -1}.get(event.direction, 0)
-        if steps:
-            self.change(size=round(self.settings["size"] * 1.06 ** steps))
+        if steps and self.panel.contains(event.x, event.y):
+            # On the lyrics: show more of them (up) or fewer (down), a line
+            # a step, unrounded in between for a touchpad's small steps.
+            rows = self.settings["lyrics_rows"]
+            goal = self._rows_goal if self._rows_goal and round(self._rows_goal) == rows else rows
+            self._rows_goal = max(MIN_ROWS, min(MAX_ROWS, goal + steps))
+            if round(self._rows_goal) != rows:
+                self.change(lyrics_rows=round(self._rows_goal))
+        elif steps:
+            # Kept unrounded between events: a touchpad sends many small
+            # steps, each too small to change the size by a whole pixel.
+            size = self.settings["size"]
+            goal = self._size_goal if self._size_goal and round(self._size_goal) == size else size
+            self._size_goal = max(MIN_SIZE, min(MAX_SIZE, goal * 1.06 ** steps))
+            if round(self._size_goal) != size:
+                self.change(size=round(self._size_goal))
         return True
 
     def _set_cursor(self, name):
@@ -861,6 +979,10 @@ class Overlay:
         box.add(check("Black vinyl", s["style"] == "label",
                       lambda: self.change(style="picture" if s["style"] == "label" else "label")))
         box.add(check("Tonearm", s["tonearm"], lambda: self.change(tonearm=not s["tonearm"])))
+        box.add(check("Lyrics", s["lyrics"], lambda: self.change(lyrics=not s["lyrics"])))
+        if s["lyrics"]:
+            box.add(check("Lyrics background", s["lyrics_background"],
+                          lambda: self.change(lyrics_background=not s["lyrics_background"])))
         box.add(check("Above windows", s["layer"] == "top",
                       lambda: self.change(layer="bottom" if s["layer"] == "top" else "top")))
         box.add(Gtk.Separator())
@@ -921,6 +1043,10 @@ class Overlay:
         add("Vocals first", lambda: self.change(vocals_first=not s["vocals_first"]),
             checked=s["vocals_first"])
         add("Tonearm", lambda: self.change(tonearm=not s["tonearm"]), checked=s["tonearm"])
+        add("Lyrics", lambda: self.change(lyrics=not s["lyrics"]), checked=s["lyrics"])
+        if s["lyrics"]:
+            add("Lyrics background", lambda: self.change(lyrics_background=not s["lyrics_background"]),
+                checked=s["lyrics_background"])
         add("Above windows", lambda: self.change(layer="bottom" if s["layer"] == "top" else "top"),
             checked=s["layer"] == "top")
         add("Settings…", self.open_settings)
@@ -968,14 +1094,6 @@ def _gdk_monitor(mon):
         if (geo.x, geo.y) == (mon["x"], mon["y"]):
             return monitor
     return None
-
-
-def _gl_context():
-    import moderngl
-    try:
-        return moderngl.create_context()
-    except Exception:  # a GL context moderngl can't detect on its own: say it's EGL
-        return moderngl.create_context(backend="egl")
 
 
 def main():

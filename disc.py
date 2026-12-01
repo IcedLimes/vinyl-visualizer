@@ -42,15 +42,16 @@ class Layout:
     cx: float
     cy: float
     radius: float
+    panel: int = 0      # height of the lyrics panel along the bottom (0: none)
 
     @classmethod
-    def for_record(cls, diameter, tonearm, text_height):
+    def for_record(cls, diameter, tonearm, text_height, panel_height=0):
         r = diameter / 2
         right = REACH_RIGHT_ARM if tonearm else REACH
         top = REACH_TOP_ARM if tonearm else REACH
         return cls(width=math.ceil((REACH + right) * r),
-                   height=math.ceil((REACH + top) * r) + text_height,
-                   cx=REACH * r, cy=top * r, radius=r)
+                   height=math.ceil((REACH + top) * r) + text_height + panel_height,
+                   cx=REACH * r, cy=top * r, radius=r, panel=panel_height)
 
     def reach(self, x, y):
         """Distance from the record's centre, in record radii."""
@@ -114,13 +115,17 @@ class Disc:
         step = dt / 0.8
         self.fade = min(1.0, self.fade + step) if self.front else max(0.0, self.fade - step)
 
-    def render(self, size, scale, layout, view):
-        """size: framebuffer px; scale: framebuffer px per layout px (HiDPI)."""
+    def render(self, size, scale, layout, view, top_down=False):
+        """size: framebuffer px; scale: framebuffer px per layout px (HiDPI).
+        top_down: read back, the framebuffer is a cairo image (rows from the
+        top, BGRA), so it can be shown without converting it."""
         w, h = size
         radius = layout.radius * scale
         self.ctx.viewport = (0, 0, w, h)
         self.ctx.clear(0.0, 0.0, 0.0, 0.0)
-        self._set("u_center", (layout.cx * scale, h - layout.cy * scale))
+        cy = layout.cy * scale if top_down else h - layout.cy * scale
+        self._set("u_center", (layout.cx * scale, cy))
+        self._set("u_top_down", 1.0 if top_down else 0.0)
         self._set("u_radius", radius)
         self._set("u_grooves", 2 * math.pi * radius / GROOVE_PX)
         self._set("u_rot", view.rot)

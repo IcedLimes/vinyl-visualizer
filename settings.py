@@ -43,6 +43,10 @@ DEFAULTS = {
     "vocals_first": True,     # while someone sings, the pulse follows their syllables
     "tonearm": True,
     "track_info": "always",   # "always", "hover" or "off"
+    "lyrics": False,          # timed lyrics, line by line, on a glass panel under the record
+    "lyrics_background": True,  # the glass behind them; off, the lyrics float on their own
+    "lyrics_opacity": 1.0,    # how solid the lyrics are; lower lets what's behind show through
+    "lyrics_rows": 5,         # lines of lyrics the panel shows (scroll on it to change)
     "hide_when_closed": True,  # fade out while no music app is running
     "preset": "Mono",
     "dark": "#000000",

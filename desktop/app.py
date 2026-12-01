@@ -105,6 +105,7 @@ class Overlay(QWidget):
         self.prefs = None
         self.speed = 0.0          # platter speed, rad/s
         self.info = 0.0           # track info opacity
+        self.live = 0.0           # 1 while the music app plays: the ring and pulse show
         self.over_record = False
         self.over_center = False
         self._through = None      # clicks pass through (see _poll_pointer)
@@ -288,8 +289,12 @@ class Overlay(QWidget):
         self.analyzer.mode = self._follow()
         self.analyzer.vocals_first = s["vocals_first"]
         self.analyzer.process(self.capture, now, lookahead=delay > 0.06)
-        v.bands = self.analyzer.levels_at(now - delay)
-        v.scale = 1.0 + PULSE_MAX * s["pulse"] * self.analyzer.pulse_at(now - delay)
+        # Only while the music app plays: paused, any sound is someone else's
+        # (a video in the browser, say), unless it's set to hear everything.
+        listening = sp.playing or self.capture.source == "system"
+        self.live = _ease(self.live, 1.0 if listening else 0.0, dt, 0.2)
+        v.bands = self.analyzer.levels_at(now - delay) * self.live
+        v.scale = 1.0 + PULSE_MAX * s["pulse"] * self.analyzer.pulse_at(now - delay) * self.live
 
         show_info = {"always": 1.0, "hover": float(self.over_record), "off": 0.0}[s["track_info"]]
         self.info = _ease(self.info, show_info, dt, 0.15)
@@ -307,7 +312,8 @@ class Overlay(QWidget):
 
         moving = any(abs(getattr(v, k) - goal) > 1e-3 for k, goal in targets.items())
         settling = self.renderer and not self.renderer.disc.settled
-        busy = (sp.playing or self.speed > 1e-3 or moving or not self.analyzer.quiet
+        busy = (sp.playing or self.speed > 1e-3 or moving
+                or (self.live > 1e-3 and not self.analyzer.quiet)
                 or abs(self.info - show_info) > 1e-3 or settling)
         self._run_at(FPS if busy else IDLE_FPS)
 

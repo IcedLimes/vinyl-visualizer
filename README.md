@@ -18,6 +18,9 @@ floats over your desktop. Windows and macOS versions are
 - **A tonearm** rests on the record while music plays and moves inward as the
   track goes. It lifts when you pause.
 - **A faint ring of ticks** around the rim follows the spectrum.
+- **Lyrics, line by line** (optional): a pane of frosted glass under the
+  record shows the song's lyrics as they're sung, the current line bright and
+  the panel gliding on to the next, like the lyrics view in Spotify.
 - **It's an overlay, not a window**: no title bar, nothing in your taskbar,
   and clicks pass through everywhere except the record.
 - **It can open and close with your music app** on its own.
@@ -103,6 +106,9 @@ keyboard shortcut.
 | Click the middle | Play / pause |
 | Drag | Move it (it remembers where) |
 | Scroll | Resize |
+| Hover a lyric | It pops out |
+| Click a lyric | Play from that line |
+| Scroll on the lyrics | Show more lines (up) or fewer (down) |
 | Right-click | Play controls, what this song pulses on, quick toggles, Settings…, Hide, Quit |
 
 Vinyl never takes keyboard input, so your keys always go to the window
@@ -155,6 +161,10 @@ Right-click the record and choose **Settings…**, or run
 | Track info | Always | Title and artist under the record: always, on hover or off. |
 | Sits | Above windows | Or on the desktop, under your windows. |
 | Tonearm | On | |
+| Lyrics | Off | Timed lyrics under the record, from [LRCLib](https://lrclib.net). Only lyrics for that exact song (title, artist and length) are shown, so some songs have none. Turning this on sends the title, artist and album of each song you play to LRCLib. |
+| Lyrics background | On | The frosted glass behind the lyrics. Off, they float on their own with a soft dark outline. |
+| Lyrics opacity | 100% | Lower makes the lyrics see-through. |
+| Lyrics lines | 5 | How many lines the panel shows, 2 to 15. You can also scroll on the lyrics. |
 | Hide while no music app is open | On | Fades out, and lets clicks through, while neither Spotify nor YouTube Music is running. |
 | Colors | Mono | The record is a duotone from **Shadows** to **Highlights** (black to white by default). **Accent** colors the ring, tonearm and text. Presets: Mono, Sepia, Slate, Crimson. |
 
@@ -176,6 +186,27 @@ These two take effect when Vinyl starts:
   or another app's). Run `playerctl -l` to see their names.
 
 Run `vinyl-visualizer --help` for the full list.
+
+## Lyrics
+
+Turn on **Lyrics** in the right-click menu or Settings. The panel draws its
+own glass tint; for the frosted blur of what's behind it, ask your compositor
+to blur the overlay. On Hyprland that's a layer rule for the namespace
+`vinyl-visualizer` with blur on and an ignore-alpha of 0.3. In a Lua config:
+
+```lua
+hl.layer_rule({ match = { namespace = "^vinyl-visualizer$" }, blur = true, ignore_alpha = 0.3, xray = false })
+```
+
+`ignore_alpha` keeps the blur to the glass, and off the record's shadow.
+With xray blur on and the record on the desktop, turn xray off for it as
+above: otherwise the glass shows a stale copy of the record behind itself.
+
+While lyrics show, the panel takes the pointer like the record does: the
+line under it pops out, a click plays the song from that line, and
+scrolling makes the panel taller or shorter.
+
+Lyrics aren't in the Windows and macOS versions yet.
 
 ## Troubleshooting
 
@@ -213,8 +244,10 @@ remove that too.
 | --- | --- |
 | `vinyl.py` | The overlay: GTK 3 layer-shell window, mouse and keyboard, menu, animation |
 | `disc.frag`, `disc.py` | The record, ring and tonearm, drawn by one OpenGL shader (moderngl) |
+| `offscreen.py` | Draws the record with an OpenGL context of its own (EGL on the Wayland display) and hands GTK each frame as an image: GTK 3's own OpenGL no longer works with Mesa 26.3 |
 | `mpris.py` | Track, position and cover from MPRIS (libplayerctl), following whichever music app is playing |
 | `sources.py` | The music apps Vinyl follows and how to recognise each one's player and audio stream |
+| `lyrics.py`, `lyrics_panel.py` | Timed lyrics from LRCLib, and the glass panel that shows them line by line |
 | `audio.py` | The app's audio stream through `parec`, analysed every 10.7 ms into spectrum levels and the beat pulse; reads the output latency from PipeWire |
 | `follow.py` | The `--with-spotify` watcher: waits on D-Bus for a music app to appear or quit |
 | `settings.py`, `prefs.py` | Saved settings, color presets and the settings window |

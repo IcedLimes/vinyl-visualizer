@@ -83,26 +83,33 @@ class Capture:
             stream = find_stream(self.app) if self.source == "player" else None
             cmd = ["parec", "--raw", "--format=float32le", f"--rate={RATE}", "--channels=2",
                    "--latency-msec=15", "--client-name=vinyl-visualizer"]
-            cmd.append(f"--monitor-stream={stream}" if stream is not None
-                       else "--device=@DEFAULT_MONITOR@")
+            if stream is not None:
+                # When the stream ends, PipeWire would otherwise link the
+                # capture to the default source instead: the microphone.
+                cmd += [f"--monitor-stream={stream}", "--property=node.dont-reconnect=true"]
+            else:
+                cmd.append("--device=@DEFAULT_MONITOR@")
             try:
                 self._proc = proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                                      stderr=subprocess.DEVNULL)
             except FileNotFoundError:
                 print("vinyl: parec is not installed, so the record won't react to music")
                 return
-            self._read(proc, look_for_app=self.source == "player" and stream is None)
+            self._read(proc, stream)
             proc.kill()
             proc.wait()
             time.sleep(0.5)
 
-    def _read(self, proc, look_for_app):
+    def _read(self, proc, stream):
+        """Reads parec until it ends, or until the app's stream changes: it
+        ended (the app closed it or restarted), a newer one is playing, or
+        it reappeared while this listens to the speakers."""
         fd = proc.stdout.fileno()
         leftover = b""
         next_look = time.monotonic() + 2
         while True:
-            if look_for_app and time.monotonic() > next_look:
-                if find_stream(self.app) is not None:
+            if self.source == "player" and time.monotonic() > next_look:
+                if find_stream(self.app) != stream:
                     return
                 next_look = time.monotonic() + 2
             if not select.select([fd], [], [], 0.5)[0]:
@@ -116,7 +123,6 @@ class Capture:
             cut = len(data) - len(data) % 8  # whole stereo frames
             leftover = data[cut:]
             self._push(np.frombuffer(data[:cut], dtype=np.float32))
-
 
     def _watch_latency(self):
         while not self._stopped:

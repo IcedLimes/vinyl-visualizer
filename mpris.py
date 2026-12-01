@@ -83,6 +83,17 @@ class Player:
     def play(self):
         self._call("play")
 
+    def seek(self, seconds):
+        """Jumps to `seconds` into the track."""
+        if self.player:
+            seconds = max(0.0, seconds)
+            try:
+                self.player.set_position(round(seconds * 1e6))
+            except GLib.Error:
+                return
+            # carry on from there straight away; the player's "seeked" confirms it
+            self._position, self._position_at = seconds, time.monotonic()
+
     def open_uri(self, uri):
         """Plays a URI right away: a spotify: one (a track, album or playlist)
         in Spotify, whichever app is being followed."""
@@ -183,6 +194,7 @@ class Player:
                 id=track_id,
                 title=title,
                 artist=artist,
+                album=_read(player.get_album),
                 art_url=_read(lambda: player.print_metadata_prop("mpris:artUrl")),
                 length=_number(_read(lambda: player.print_metadata_prop("mpris:length"))) / 1e6,
             )

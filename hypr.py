@@ -46,6 +46,16 @@ def request(name):
         return None
 
 
+def option(name):
+    """A config option's value (bool, int, float or text), or None."""
+    opt = request(f"getoption {name}")
+    if isinstance(opt, dict):
+        for kind in ("bool", "int", "float", "str"):
+            if kind in opt:
+                return opt[kind]
+    return None
+
+
 def cursor():
     pos = request("cursorpos")
     return (pos["x"], pos["y"]) if isinstance(pos, dict) else None

@@ -22,6 +22,7 @@ class Track:
     id: str = ""          # the player's id for the track, e.g. /com/spotify/track/...
     title: str = ""
     artist: str = ""
+    album: str = ""
     art_url: str = ""
     length: float = 0.0  # seconds; 0 when unknown
 

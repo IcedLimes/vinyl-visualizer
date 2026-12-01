@@ -26,6 +26,7 @@ uniform float u_hover;      // 0..1: the play/pause button over the centre
 uniform float u_playing;    // 1 shows pause, 0 shows play
 uniform float u_scale;      // the record's size with the beat pulse (1 at rest)
 uniform float u_opacity;    // fades the whole overlay
+uniform float u_top_down;   // 1: rows from the top and bytes in BGRA order, as cairo keeps an image
 
 out vec4 frag;
 
@@ -150,6 +151,7 @@ float counterweight(vec2 p) {
 void main() {
     float unit = 1.0 / u_radius;                       // one pixel, in record radii
     vec2  p    = (gl_FragCoord.xy - u_center) * unit;  // the tonearm stays put...
+    if (u_top_down > 0.5) p.y = -p.y;
     vec2  q    = p / u_scale;                          // ...while the record swells with the beat
     float r    = length(q);
     float th   = atan(q.y, q.x);
@@ -201,4 +203,5 @@ void main() {
     }
 
     frag = col * u_opacity;
+    if (u_top_down > 0.5) frag = frag.bgra;
 }
