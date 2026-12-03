@@ -3,7 +3,7 @@ moon on an Evangelion desktop. The desktop describes it in a small JSON file
 ($XDG_RUNTIME_DIR/vinyl-dock.json, watched for changes):
 
     {"monitor": "eDP-1", "cx": 1793, "cy": 830, "r": 374,
-     "uri": "spotify:track:...",
+     "uri": "https://music.youtube.com/watch?v=...",
      "notify": ["quickshell", "-c", "eva", "ipc", "call", "eva", "moon"]}
 
 cx, cy and r are in the monitor's layout pixels. With "open": false (windows
@@ -11,8 +11,9 @@ cover the circle) nothing docks. While you drag the record,
 `notify` is run with an event appended: "grab" when the drag starts, "hover"
 and "leave" as the record's middle enters or leaves the circle, "release"
 when it's dropped elsewhere, "dock" when it's dropped in (the record glides
-to the circle and takes its size, and `uri` starts playing, or carries on if
-it's already the current track) and "undock" when
+to the circle and takes its size, and `uri` -- a spotify: URI or a YouTube
+Music link, played in that app -- starts playing, or carries on if it's
+already the current track) and "undock" when
 it's dragged back out. Without the file, none of this happens.
 
 Separately it reports "present" while the record sits in the dock and is on

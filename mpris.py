@@ -8,6 +8,7 @@ so this needs no developer app, login or API key.
 
 import threading
 import time
+from urllib.parse import parse_qs, urlparse
 
 import gi
 
@@ -74,9 +75,11 @@ class Player:
         self._call("previous")
 
     def has_track(self, uri):
-        """Whether a spotify:track: URI is the current track (MPRIS gives its id
-        as /com/spotify/track/<id>, older clients as spotify:track:<id>)."""
-        want = uri.rsplit(":", 1)[-1] if uri else ""
+        """Whether a track URI is the current track: a spotify:track: one (MPRIS
+        gives its id as /com/spotify/track/<id>, older clients as
+        spotify:track:<id>) or a YouTube Music link (.../watch?v=<id>; its MPRIS
+        id ends in /Track/<id>)."""
+        want = _track_key(uri)
         have = self.track.id.replace(":", "/").rsplit("/", 1)[-1] if self.track.id else ""
         return bool(want) and want == have
 
@@ -95,12 +98,17 @@ class Player:
             self._position, self._position_at = seconds, time.monotonic()
 
     def open_uri(self, uri):
-        """Plays a URI right away: a spotify: one (a track, album or playlist)
-        in Spotify, whichever app is being followed."""
-        player = self.player
-        if uri and uri.startswith("spotify:"):
-            player = next((p for p, s in self.players.items() if s is sources.SPOTIFY), player)
-        if player and uri:
+        """Plays a URI right away in the app it belongs to: a spotify: one (a
+        track, album or playlist) in Spotify, a YouTube Music link in YouTube
+        Music, whichever app is being followed; anything else in that one.
+        Nothing if its app isn't running (handing it to another would open it
+        in its own app instead)."""
+        if not uri:
+            return
+        source = _source_for_uri(uri)
+        player = (next((p for p, s in self.players.items() if s is source), None) if source
+                  else self.player)
+        if player:
             try:
                 player.open(uri)
             except GLib.Error:
@@ -259,3 +267,25 @@ def _number(text):
         return float(text)
     except ValueError:
         return 0.0
+
+
+def _source_for_uri(uri):
+    """The app a track URI plays in, or None if it's not one of them."""
+    if uri.startswith("spotify:"):
+        return sources.SPOTIFY
+    host = urlparse(uri).hostname or ""
+    if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+        return sources.YOUTUBE_MUSIC
+    return None
+
+
+def _track_key(uri):
+    """The track id in a spotify:track: URI or a YouTube (Music) link."""
+    if not uri:
+        return ""
+    if uri.startswith("spotify:"):
+        return uri.rsplit(":", 1)[-1]
+    url = urlparse(uri)
+    if url.hostname == "youtu.be":
+        return url.path.strip("/")
+    return (parse_qs(url.query).get("v") or [""])[0]
