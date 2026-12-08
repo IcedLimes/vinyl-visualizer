@@ -8,9 +8,11 @@ hides it; --with-spotify keeps it opening and closing along with the music app.
 """
 
 import argparse
+import io
 import math
 import os
 import re
+import shutil
 import signal
 import sys
 import threading
@@ -143,6 +145,9 @@ class Overlay:
         self._size_goal = None    # scroll-resizing: the size, unrounded
         self._center = None       # ...and the record's middle, unrounded (see _apply)
         self._rows_goal = None    # scrolling on the lyrics: their number of lines, unrounded
+        self._backdrop = 0.0      # what's behind the lyrics, eased: 0 dark, 1 light
+        self._backdrop_goal = 0.0
+        self._sampling = False    # a look behind the lyrics is under way
         self.over_record = False
         self._holding = False     # takes the keyboard on demand (see _hold_pointer)
         self.over_center = False
@@ -171,6 +176,8 @@ class Overlay:
         self._apply()
         self.window.show_all()
         self._run_at(FPS)
+        if _layer_shell() and shutil.which("grim"):
+            GLib.timeout_add_seconds(2, self._look_behind_lyrics)
         if _layer_shell() and hypr.watch(self._hypr_event):
             self._look_again()
 
@@ -491,8 +498,13 @@ class Overlay:
                 cr.paint()
         lay, s = self.layout, self.settings
         if lay.panel:
-            self.panel.draw(cr, self._panel_box(),
-                            lyrics_px(lay.radius), config.rgb(s["dark"]), config.rgb(s["light"]),
+            dark, light = config.rgb(s["dark"]), config.rgb(s["light"])
+            if not s["lyrics_background"]:
+                # Floating lyrics take the color that stands out from what's
+                # behind them: light on dark, dark (with a light edge) on light.
+                f = self._backdrop
+                dark, light = _mix(dark, light, f), _mix(light, dark, f)
+            self.panel.draw(cr, self._panel_box(), lyrics_px(lay.radius), dark, light,
                             self.view.opacity, glass=s["lyrics_background"],
                             text_opacity=s["lyrics_opacity"])
         return False
@@ -502,6 +514,50 @@ class Overlay:
         lay = self.layout
         half = min(lay.cx, lay.width - lay.cx)
         return (lay.cx - half, lay.height - lay.panel, 2 * half, lay.panel)
+
+    def _look_behind_lyrics(self):
+        """Every couple of seconds, while the lyrics float without their
+        glass: looks at what's behind them, so they can stand out from it.
+        An app can't see behind its own window, so this takes a screenshot
+        of the panel (grim) and reads the strips down its sides, where no
+        text is ever drawn. Only their brightness is kept."""
+        s, lay = self.settings, self.layout
+        if (self._sampling or not s["lyrics"] or s["lyrics_background"] or not lay.panel
+                or self.panel.alpha < 0.5 or self.panel.hover >= 0 or self._press
+                or self._hidden or not self.window.get_visible()):
+            return GLib.SOURCE_CONTINUE
+        mon = self._monitor()
+        x, y, w, h = self._panel_box()
+        left, top = round(mon["x"] + s["x"] + x), round(mon["y"] + s["y"] + y)
+        geometry = f"{left},{top} {round(w)}x{round(h)}"
+        try:
+            proc = Gio.Subprocess.new(["grim", "-t", "ppm", "-g", geometry, "-"],
+                                      Gio.SubprocessFlags.STDOUT_PIPE
+                                      | Gio.SubprocessFlags.STDERR_SILENCE)
+        except GLib.Error:
+            return GLib.SOURCE_CONTINUE
+        self._sampling = True
+        margin = max(3, round(lyrics_px(lay.radius) * 0.45))  # inside the panel's padding
+        proc.communicate_async(None, None, self._got_backdrop, (margin / w, w))
+        return GLib.SOURCE_CONTINUE
+
+    def _got_backdrop(self, proc, result, margins):
+        self._sampling = False
+        try:
+            _ok, out, _err = proc.communicate_finish(result)
+            from PIL import Image
+            import numpy as np
+            image = np.asarray(Image.open(io.BytesIO(out.get_data())).convert("RGB"), np.float32)
+        except Exception:  # no screenshot to be had (not wlroots, say): keep the colors
+            return
+        side = max(1, round(image.shape[1] * margins[0]))
+        strips = np.concatenate([image[:, :side], image[:, -side:]], axis=1) / 255
+        light = float(np.median(strips @ np.array([0.2126, 0.7152, 0.0722], np.float32)))
+        if light > 0.6:      # a light backdrop: dark lyrics
+            self._backdrop_goal = 1.0
+        elif light < 0.4:    # a dark one: light lyrics (in between, leave them be)
+            self._backdrop_goal = 0.0
+        self._run_at(FPS)
 
     def _run_at(self, fps):
         if fps != self._fps:
@@ -552,6 +608,7 @@ class Overlay:
             self.disc.update(dt)
         if s["lyrics"]:  # the line being heard: the player's position, less the output's delay
             self.panel.update(sp.position - delay, dt)
+            self._backdrop = _ease(self._backdrop, self._backdrop_goal, dt, 0.4)
 
         show_info = {"always": 1.0, "hover": float(self.over_record), "off": 0.0}[s["track_info"]]
         self.info = _ease(self.info, show_info, dt, 0.15)
@@ -566,7 +623,8 @@ class Overlay:
         busy = (sp.playing or self.speed > 1e-3 or moving or self._glide
                 or (self.live > 1e-3 and not self.analyzer.quiet)
                 or abs(self.info - show_info) > 1e-3 or (self.disc and not self.disc.settled)
-                or (s["lyrics"] and not self.panel.settled))
+                or (s["lyrics"] and (not self.panel.settled
+                                     or self._backdrop != self._backdrop_goal)))
         fps = FPS if busy and not self._hidden else IDLE_FPS
         if fps != self._fps:
             self._timer = 0
@@ -1063,6 +1121,10 @@ def _layer_shell():
     """Whether the overlay can be a layer surface: Wayland compositors with
     wlr-layer-shell, such as Hyprland, Sway, KDE Plasma and river."""
     return GtkLayerShell is not None and GtkLayerShell.is_supported()
+
+
+def _mix(a, b, t):
+    return tuple(x + (y - x) * t for x, y in zip(a, b))
 
 
 def _ease(value, target, dt, tau):

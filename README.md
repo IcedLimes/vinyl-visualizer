@@ -162,7 +162,7 @@ Right-click the record and choose **Settings…**, or run
 | Sits | Above windows | Or on the desktop, under your windows. |
 | Tonearm | On | |
 | Lyrics | Off | Timed lyrics under the record, from [LRCLib](https://lrclib.net). Only lyrics for that exact song (title, artist and length) are shown, so some songs have none. Turning this on sends the title, artist and album of each song you play to LRCLib. |
-| Lyrics background | On | The frosted glass behind the lyrics. Off, they float on their own with a soft dark outline. |
+| Lyrics background | On | The frosted glass behind the lyrics. Off, they float on their own, and turn dark (with a light edge) over light windows and light over dark ones, so they stand out from whatever is behind. Telling which takes `grim`, which glances at the strips down the panel's sides every couple of seconds. |
 | Lyrics opacity | 100% | Lower makes the lyrics see-through. |
 | Lyrics lines | 5 | How many lines the panel shows, 2 to 15. You can also scroll on the lyrics. |
 | Hide while no music app is open | On | Fades out, and lets clicks through, while neither Spotify nor YouTube Music is running. |

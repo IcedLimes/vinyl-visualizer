@@ -18,6 +18,13 @@ from gi.repository import GLib, Playerctl  # noqa: E402
 import sources  # noqa: E402
 from media import Track, load_cover  # noqa: E402  (Track is re-exported for callers)
 
+# Some players (YouTube Music's) give their position in whole seconds. They're
+# read this often, and a reading that has just ticked over to the next second
+# shows where in the second the song is: it crossed it this long ago, about
+# (the player's own update, then the wait for the next reading).
+CLOSE_READS = 0.25    # s between readings of such a player
+TICK_LAG = 0.2        # s
+
 _LOOPS = {"None": Playerctl.LoopStatus.NONE, "Track": Playerctl.LoopStatus.TRACK,
           "Playlist": Playerctl.LoopStatus.PLAYLIST}
 
@@ -39,15 +46,19 @@ class Player:
         self.source = self.sources[0]  # ...and which app it is
         self.track = Track()
         self.playing = False
-        self._position = 0.0
+        self._position = 0.0      # the clock: seconds into the track at _position_at...
         self._position_at = time.monotonic()
+        self._ticking = False     # ...running on from there while playing
+        self._whole = 0           # readings in a row in whole seconds (3+: such a player)
+        self._last_reading = None
+        self._polls = 0
         self._cover_url = None
 
         self.manager = Playerctl.PlayerManager()
         self.manager.connect("name-appeared", self._appeared)
         self.manager.connect("player-vanished", self._vanished)
         GLib.idle_add(self._scan)  # so callbacks start once the caller is set up
-        GLib.timeout_add_seconds(2, self._resync)
+        GLib.timeout_add(round(CLOSE_READS * 1000), self._resync)
 
     @property
     def running(self):
@@ -56,9 +67,7 @@ class Player:
     @property
     def position(self):
         """Seconds into the track, carried forward between MPRIS reads."""
-        pos = self._position
-        if self.playing:
-            pos += time.monotonic() - self._position_at
+        pos = self._clock()
         return min(pos, self.track.length) if self.track.length else pos
 
     @property
@@ -95,7 +104,7 @@ class Player:
             except GLib.Error:
                 return
             # carry on from there straight away; the player's "seeked" confirms it
-            self._position, self._position_at = seconds, time.monotonic()
+            self._set_clock(seconds)
 
     def open_uri(self, uri):
         """Plays a URI right away in the app it belongs to: a spotify: one (a
@@ -182,12 +191,13 @@ class Player:
     def _follow(self, player):
         self.player = player
         self.source = self.players.get(player, self.source)
-        self._refresh()
+        self._whole, self._last_reading = 0, None  # it may count differently
+        self._refresh(new_player=True)
 
     # ---- the followed player ----------------------------------------------
 
-    def _refresh(self):
-        player = self.player
+    def _refresh(self, new_player=False):
+        player, old_id = self.player, self.track.id
         if player:
             self.playing = _is_playing(player)
             title = _read(player.get_title)
@@ -209,23 +219,55 @@ class Player:
         else:
             self.playing = False
             self.track = Track()
-        self._read_position()
+        self._read_position(hard=new_player or self.track.id != old_id)
         if self.track.art_url != self._cover_url:
             self._cover_url = self.track.art_url
             threading.Thread(target=self._load_cover, args=(self._cover_url,), daemon=True).start()
         self.on_change()
 
-    def _read_position(self):
-        self._position = 0.0
-        if self.player:
-            try:
-                self._position = self.player.get_position() / 1e6
-            except GLib.Error:
-                pass
-        self._position_at = time.monotonic()
+    def _clock(self):
+        pos = self._position
+        if self._ticking:
+            pos += time.monotonic() - self._position_at
+        return pos
+
+    def _set_clock(self, seconds):
+        self._position, self._position_at = seconds, time.monotonic()
+
+    def _read_position(self, hard=False):
+        """Sets the clock by the player's position. A player that counts in
+        whole seconds only says which second the song is in: the clock keeps
+        its own sense of where in that second, set by the ticks from one to
+        the next, and jumps only for a new track or a seek."""
+        self._set_clock(self._clock() if self.player else 0.0)
+        self._ticking = self.playing  # (from here on: the clock stopped or started just now)
+        if not self.player:
+            return
+        try:
+            reading = self.player.get_position() / 1e6
+        except GLib.Error:
+            return
+        last, self._last_reading = self._last_reading, reading
+        self._whole = self._whole + 1 if reading == int(reading) else 0
+        if self._whole < 3:  # a player that counts precisely: as it says
+            self._set_clock(reading)
+            return
+        clock = self._clock()
+        if hard or self._whole == 3 or abs(clock - reading) > 2.5:
+            # a new track, a seek, or just found to count in seconds: the middle of its second
+            self._set_clock(reading + 0.5)
+            return
+        if self.playing and last is not None and reading == last + 1:
+            clock += (reading + TICK_LAG - clock) * 0.5  # it just ticked over: about here
+        # never behind the second it's in, nor far past it
+        self._set_clock(min(max(clock, reading), reading + 1 + TICK_LAG))
 
     def _resync(self):
-        if self.playing:  # MPRIS doesn't announce position, so re-read it now and then
+        """MPRIS doesn't announce the position, so it's read now and then:
+        every 2 s, or closely for a player that counts in whole seconds."""
+        self._polls += 1
+        # (closely from the first whole-second reading on, to tell which kind it is soon)
+        if self.playing and (self._whole >= 1 or self._polls % round(2 / CLOSE_READS) == 0):
             self._read_position()
         return GLib.SOURCE_CONTINUE
 
