@@ -25,13 +25,16 @@ ARM_LEN = 1.25
 ARM_REST = math.radians(-82)            # parked beside the record
 GROOVE_START, GROOVE_END = 0.95, 0.38   # stylus radius at the start and end of a track
 
-# With the beat pulse at full strength the record swells by up to this much.
+# With the beat pulse at full strength the record swells by up to this much
+# with the beat and the voice, and hits push it up to HIT_BOOST further.
 PULSE_MAX = 0.1
+HIT_BOOST = 0.6
+SWELL_MAX = PULSE_MAX * (1 + HIT_BOOST)   # the most it ever swells
 
 # How far the overlay reaches past the record's centre, in record radii: room
 # for the spectrum ring and shadows at full swell, plus the tonearm on the right.
-REACH = 1.33
-REACH_RIGHT_ARM, REACH_TOP_ARM = 1.46, 1.33
+REACH = 1.40
+REACH_RIGHT_ARM, REACH_TOP_ARM = 1.50, 1.40
 
 
 @dataclass

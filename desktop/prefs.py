@@ -24,6 +24,7 @@ class Prefs(QDialog):
         self._scale("Spin speed", "rpm", 0, 45, 0.5, "{:.1f} rpm", float)
         self._scale("Spectrum ring", "visualizer", 0, 1, 0.05, "{:.0%}", float)
         self._scale("Beat pulse", "pulse", 0, 1, 0.05, "{:.0%}", float)
+        self._scale("Beat bounce", "beat_bounce", 0, 1, 0.05, "{:.0%}", float)
         self._scale("Sync offset", "sync_offset", -100, 400, 5, "{:+.0f} ms", int)
         self._combo("Pulse follows", "follow", [("hits", "Hits (drums, accents)"),
                                                 ("notes", "Every note of the lead")])

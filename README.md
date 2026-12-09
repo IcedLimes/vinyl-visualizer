@@ -154,6 +154,7 @@ Right-click the record and choose **Settings…**, or run
 | Spin speed | 8 rpm | Real records turn at 33⅓ or 45. |
 | Spectrum ring | 40% | 0 turns it off. |
 | Beat pulse | 50% | How much the record swells on the beat. 0 turns it off. |
+| Beat bounce | 35% | A soft bounce on every beat, kept in time with the song's tempo, under the beat pulse. It only shows while the song has a steady tempo, and fades out for music without one. 0 turns it off. |
 | Pulse follows | Hits | What songs pulse on unless you've chosen otherwise for that song (right-click → *This song pulses on…*): **hits** (drums, chords, accents) or **every note** of the lead line. Per-song choices are remembered. |
 | Vocals first | On | While someone is singing, the record swells with their voice and stays up through held notes, and beats still push it further on top. It finds the voice in the centre of the stereo mix, so it works best on songs with a centred lead vocal, and stays off for mono recordings. |
 | Sync offset | 0 ms | Fine-tunes when the ring and pulse land relative to what you hear. Vinyl already waits out your output's latency (Bluetooth headphones delay the sound by 100–300 ms); positive values show them later, negative earlier. |
@@ -225,7 +226,8 @@ Lyrics aren't in the Windows and macOS versions yet.
   windows on that workspace `no_focus` stops it; in a Lua config:
   `hl.window_rule({ match = { workspace = "special:minimized" }, no_focus = true })`.
 - **Anything else.** Run `vinyl-visualizer` from a terminal; any errors are
-  printed there.
+  printed there. Started in the background (with `--with-spotify` or from
+  your app menu), it writes them to `~/.local/state/vinyl-visualizer/vinyl.log`.
 
 ## Uninstall
 

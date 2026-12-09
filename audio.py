@@ -180,6 +180,127 @@ def display_delay(output_latency, adjust=0.0):
     return max(0.0, output_latency - CAPTURE_LATENCY - RENDER_LATENCY - LEAD + adjust)
 
 
+class Tempo:
+    """The song's tempo, and a grid of beats kept in step with it, from the
+    onset strength: how much new sound each hop brings. Every half second it
+    looks for the spacing at which the last 8 s of onsets repeat best (their
+    autocorrelation), favouring tempos most songs have (Ellis 2007) and the
+    one it already has, then lines the grid up with the hits. The record can
+    then bounce on every beat, on time rather than after it's heard, while
+    the tempo is clear; it fades out when it isn't (no steady beat)."""
+
+    WINDOW = 8.0             # s of onsets the tempo is judged on
+    EVERY = 0.5              # s between judgements
+    BPM_RANGE = (60, 190)
+    PRIOR_BPM, PRIOR_OCTAVES = 110.0, 0.9  # most songs sit near here
+    DOUBLE = 0.25            # how much a tempo's fit at twice its spacing counts
+    FLOOR = 1.0              # onset strengths (z-scores) below this aren't hits
+    PHASE_WINDOW = 4.0       # s of onsets the beats are lined up with
+    CLEAR = (0.08, 0.30)     # autocorrelation peak: no tempo below, a clear one above
+    FADE = 1.0               # s: the bounce fades in and out this slowly
+
+    def __init__(self):
+        size = int(self.WINDOW / HOP_TIME)
+        self._onsets = collections.deque(maxlen=size)
+        self._times = collections.deque(maxlen=size)
+        self._since = 0.0          # s since the last judgement
+        self._quiet = 0.0          # s of silence in a row
+        self.period = None         # s between beats
+        self.origin = None         # the time of one beat: the rest are whole periods away
+        self.clarity = 0.0         # how clear the tempo is, 0..1
+        self.level = 0.0           # how much the beat shows: clarity, eased
+
+    @property
+    def bpm(self):
+        return 60 / self.period if self.period else None
+
+    def reset(self):
+        """Another song: its tempo is found afresh (the bounce fades out meanwhile)."""
+        self._onsets.clear()
+        self._times.clear()
+        self.period = self.origin = None
+        self.clarity = 0.0
+
+    def add(self, t, strength):
+        """One hop's onset strength (None in silence)."""
+        if strength is None:
+            self._quiet += HOP_TIME
+            if self._quiet > 1.0:  # stopped: the next song starts from scratch
+                self.reset()
+        else:
+            self._quiet = 0.0
+            # only clear onsets: the small ripple of a steady sound, scaled up
+            # with the rest, can repeat as regularly as a beat
+            self._onsets.append(min(max(strength - self.FLOOR, 0.0), 5.0))
+            self._times.append(t)
+        self._since += HOP_TIME
+        if self._since >= self.EVERY:
+            self._since = 0.0
+            self._judge()
+        self.level += (self.clarity - self.level) * (1 - math.exp(-HOP_TIME / self.FADE))
+
+    def bounce(self, t):
+        """The beat's bounce at time t, 0..1: full on a beat, fading by the next."""
+        if self.period is None or self.level < 0.01:
+            return 0.0
+        since = (t - self.origin) % self.period
+        return self.level * math.exp(-since / min(0.16, 0.3 * self.period))
+
+    def _judge(self):
+        x = np.array(self._onsets)
+        if len(x) < 4.0 / HOP_TIME or x.std() < 1e-3:
+            self.clarity = 0.0
+            return
+        # Only what changes from hop to hop counts: a song's slow swells
+        # (a crescendo, a pad fading in and out) would read as a tempo.
+        smooth = int(0.4 / HOP_TIME)
+        centred = x - np.convolve(x, np.ones(smooth) / smooth, mode="same")
+        n = len(centred)
+        spectrum = np.fft.rfft(centred, 2 * n)
+        acf = np.fft.irfft(spectrum * np.conj(spectrum))[:n]
+        acf /= acf[0]
+        lo = int(60 / self.BPM_RANGE[1] / HOP_TIME)
+        hi = min(int(60 / self.BPM_RANGE[0] / HOP_TIME) + 1, n // 2 - 1)
+        lags = np.arange(lo, hi + 1)
+        bpm = 60 / (lags * HOP_TIME)
+        # A beat repeats at twice its spacing too: count that in, so a tempo
+        # whose double also fits beats one that only happens to fit once.
+        score = acf[lags] + self.DOUBLE * acf[np.minimum(2 * lags, n - 1)]
+        score = score * np.exp(-0.5 * (np.log2(bpm / self.PRIOR_BPM) / self.PRIOR_OCTAVES) ** 2)
+        if self.period:  # keep to the tempo it has, rather than flip to a near one
+            near = np.exp(-0.5 * (np.log2(bpm * self.period / 60) / 0.03) ** 2)
+            score = score * (1 + 0.3 * near)
+        i = int(np.argmax(score))
+        lag = float(lags[i])
+        if 0 < i < len(lags) - 1:  # between two lags: where the peak really is
+            a, b, c = acf[lags[i] - 1], acf[lags[i]], acf[lags[i] + 1]
+            if a - 2 * b + c < 0:
+                lag += min(0.5, max(-0.5, 0.5 * (a - c) / (a - 2 * b + c)))
+        period = lag * HOP_TIME
+        clear = (acf[lags[i]] - self.CLEAR[0]) / (self.CLEAR[1] - self.CLEAR[0])
+        steady = self.period is not None and abs(period / self.period - 1) < 0.04
+        self.clarity = min(1.0, max(0.0, clear)) * (1.0 if steady else 0.4)
+        self._line_up(x, period, steady)
+
+    def _line_up(self, x, period, steady):
+        """Sets the beats where the hits of the last few seconds fall best."""
+        times = self._times
+        steps = period / HOP_TIME
+        count = max(2, int(self.PHASE_WINDOW / period))
+        offsets = np.arange(int(round(steps)))
+        back = np.round(np.arange(count)[:, None] * steps + offsets[None, :]).astype(int)
+        back = np.minimum(back, len(x) - 1)
+        fit = x[len(x) - 1 - back].sum(axis=0)    # each offset: the onsets on its beats
+        beat = times[len(x) - 1 - int(offsets[int(np.argmax(fit))])]
+        if not steady or self.origin is None:
+            self.period, self.origin = period, beat
+            return
+        # in step already: ease the grid toward the hits, so it doesn't jitter
+        nearest = self.origin + round((beat - self.origin) / self.period) * self.period
+        self.origin = nearest + 0.3 * (beat - nearest)
+        self.period += 0.2 * (period - self.period)
+
+
 class Analyzer:
     """Analyses the captured audio every HOP samples, in audio time, into:
 
@@ -209,7 +330,8 @@ class Analyzer:
     # the last one. It shows at full size at once and decays from there.
     PRE_MAX, POST_MAX, REFRACTORY = 3, 3, 7
     WARM_UP = 1.5    # s after silence with pulses capped at half
-    RELEASE = 0.12   # s, decay time constant
+    RELEASE = 0.14   # s, decay time constant
+    HIT_CURVE = 1.5  # sizes are raised to this: strong hits stay full, weak ones shrink
 
     # Notes mode: new pitches appearing between 300 Hz and 5 kHz (above the
     # bass), each bin against its loudest of the last two hops, loud partials
@@ -265,6 +387,8 @@ class Analyzer:
         self.voice_bins = (freqs >= self.VOICE_RANGE[0]) & (freqs < self.VOICE_RANGE[1])
         self.mode = "hits"
         self.vocals_first = True
+        self.beat = 0.0              # how much the record bounces on every beat, 0..1
+        self.tempo = Tempo()
 
         self.levels = np.zeros(self.BANDS)
         self._ref = -40.0
@@ -324,12 +448,19 @@ class Analyzer:
     def release(self):
         return self.NOTE_RELEASE if self.mode == "notes" else self.RELEASE
 
-    def pulse_at(self, t):
-        """The pulse as it was at time t (decaying on from the hop before it)."""
-        for at, pulse in reversed(self._pulses):
-            if at <= t:
-                return pulse * math.exp(-(t - at) / self.release)
-        return 0.0
+    def pulse_at(self, t, hit_boost=0.0):
+        """How far the record swells at time t: the voice and the bounce on
+        every beat take it up to 1, and hits push it on from wherever that
+        is, up to 1 + hit_boost for a full one, so they stand out from the
+        steadier motion under them."""
+        hold = hit = 0.0
+        for at, voice, env in reversed(self._pulses):
+            if at <= t:  # (the hit decaying on from the hop before t)
+                hold, hit = voice, env * math.exp(-(t - at) / self.release)
+                break
+        beat = self.beat * self.tempo.bounce(t) if self.beat else 0.0
+        base = 1 - (1 - hold) * (1 - beat)
+        return base + hit * (1 - base + hit_boost)
 
     def levels_at(self, t):
         for at, levels in reversed(self._level_log):
@@ -351,6 +482,7 @@ class Analyzer:
         audible = 10 * math.log10(spec.sum() + 1e-12) >= self.GATE_DB
         loudness, singing = self._voice(left, right) if audible else (None, 0.0)
         z = self._onset(spec, db, t, singing)
+        self.tempo.add(t, z)
         if z is None:  # silence: the next note starts from scratch
             self._note_prev.clear()
         note = self._note(spec) if z is not None else None
@@ -468,11 +600,12 @@ class Analyzer:
                         size = min(1.0, (value - 0.8) / 1.2)
                     if t - self._opened_at < self.WARM_UP:
                         size = min(size, 0.5)
+        size = size ** self.HIT_CURVE
         self._env = max(self._env * math.exp(-(t - self._env_at) / self.release), size)
         self._env_at = t
         # The voice holds the record up; beats push it the rest of the way.
         hold = self.VOICE_HOLD * self._voice_swell(t, loudness, singing)
-        self._pulses.append((t, hold + self._env * (1 - hold)))
+        self._pulses.append((t, hold, self._env))
 
     def _voice_swell(self, t, loudness, singing):
         """How far the voice holds the record up at time t, 0..1: its loudness

@@ -17,6 +17,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 
 try:
     import cairo
@@ -39,7 +40,7 @@ import hypr  # noqa: E402
 import lyrics  # noqa: E402
 import settings as config  # noqa: E402
 from audio import Analyzer, Capture, display_delay  # noqa: E402
-from disc import ARM_REST, PULSE_MAX, Layout, View, arm_angle  # noqa: E402
+from disc import ARM_REST, HIT_BOOST, PULSE_MAX, SWELL_MAX, Layout, View, arm_angle  # noqa: E402
 from dock import Dock  # noqa: E402
 from lyrics_panel import (MAX_ROWS, MIN_ROWS, LyricsPanel, font_px as lyrics_px,  # noqa: E402
                           panel_height)
@@ -145,9 +146,11 @@ class Overlay:
         self._size_goal = None    # scroll-resizing: the size, unrounded
         self._center = None       # ...and the record's middle, unrounded (see _apply)
         self._rows_goal = None    # scrolling on the lyrics: their number of lines, unrounded
+        self._tempo_for = None    # the song the beat's tempo is for
         self._backdrop = 0.0      # what's behind the lyrics, eased: 0 dark, 1 light
         self._backdrop_goal = 0.0
         self._sampling = False    # a look behind the lyrics is under way
+        self._last_error, self._repeats = None, 0  # the last frame that failed (see _frame)
         self.over_record = False
         self._holding = False     # takes the keyboard on demand (see _hold_pointer)
         self.over_center = False
@@ -160,6 +163,7 @@ class Overlay:
         self._present = None      # last told: in the dock and on screen
         self._cursor = None
         self._menu = None
+        self._menu_pane = None    # the clear pane the menu sits on (see _show_menu_on_pane)
         self._save_id = 0
         self._timer = 0
         self._fps = 0
@@ -322,7 +326,7 @@ class Overlay:
         if self._menu_open:
             region = cairo.Region(cairo.RectangleInt(0, 0, lay.width, lay.height))
         elif interactive:
-            reach = lay.radius * (1 + PULSE_MAX * self.settings["pulse"]) + 1  # room to swell
+            reach = lay.radius * (1 + SWELL_MAX * self.settings["pulse"]) + 1  # room to swell
             region = _circle(lay.cx, lay.cy, reach)
             if lyrics:
                 x, y, w, h = self._panel_box()
@@ -410,6 +414,9 @@ class Overlay:
 
     def _on_track(self):
         self.capture.listen_to(self.player.source)  # it may be another app now
+        if self.player.track.id != self._tempo_for:  # another song: find its tempo afresh
+            self._tempo_for = self.player.track.id
+            self.analyzer.tempo.reset()
         self._update_label()
         self._look_up_lyrics()
         self._run_at(FPS)
@@ -567,6 +574,23 @@ class Overlay:
             self._timer = GLib.timeout_add(1000 // fps, self._frame)
 
     def _frame(self):
+        """One frame. An error in it is logged and the next frame comes anyway:
+        GLib drops a timer whose callback raises, and with it every frame
+        after, which froze the record on whatever it showed last."""
+        try:
+            return self._next_frame()
+        except Exception:
+            error = traceback.format_exc()
+            if error != self._last_error:  # each new one in full; a repeat only now and then
+                self._last_error, self._repeats = error, 0
+                print(f"vinyl: a frame failed ({time.strftime('%H:%M:%S')}):\n{error}", end="")
+            else:
+                self._repeats += 1
+                if self._repeats % 600 == 0:
+                    print(f"vinyl: ...and {self._repeats} more frames the same way")
+            return GLib.SOURCE_CONTINUE
+
+    def _next_frame(self):
         now = time.monotonic()
         dt = min(now - self._last, 0.1)
         self._last = now
@@ -597,13 +621,14 @@ class Overlay:
         delay = display_delay(self.capture.output_latency, s["sync_offset"] / 1000)
         self.analyzer.mode = self._follow()
         self.analyzer.vocals_first = s["vocals_first"]
+        self.analyzer.beat = s["beat_bounce"]
         self.analyzer.process(self.capture, now, lookahead=delay > 0.06)
         # Only while the music app plays: paused, any sound is someone else's
         # (a video in the browser, say), unless it's set to hear everything.
         listening = sp.playing or self.capture.source == "system"
         self.live = _ease(self.live, 1.0 if listening else 0.0, dt, 0.2)
         v.bands = self.analyzer.levels_at(now - delay) * self.live
-        v.scale = 1.0 + PULSE_MAX * s["pulse"] * self.analyzer.pulse_at(now - delay) * self.live
+        v.scale = 1.0 + PULSE_MAX * s["pulse"] * self.analyzer.pulse_at(now - delay, HIT_BOOST) * self.live
         if self.disc:
             self.disc.update(dt)
         if s["lyrics"]:  # the line being heard: the player's position, less the output's delay
@@ -966,6 +991,8 @@ class Overlay:
         separate popup menu takes the keyboard, and when it closed Hyprland
         handed focus back to your last window, even a minimized one, which
         flashed every minimized window on screen. A popover takes nothing."""
+        if _layer_shell():
+            return self._show_menu_on_pane(event)
         pop = Gtk.Popover(relative_to=self.area, modal=True)
         pop.get_style_context().add_class("menu")
         box = self._menu_contents(pop)
@@ -988,6 +1015,53 @@ class Overlay:
         self._menu = pop
         self._menu_away = 0
         GLib.timeout_add(250, self._menu_watch)
+
+    def _show_menu_on_pane(self, event):
+        """The menu on a clear pane over the whole screen. Clicks outside the
+        overlay never reach it, so a menu inside it could only close once
+        the pointer had been away a while; on the pane, a click anywhere off
+        the menu lands on the pane and closes it at once. Like the overlay,
+        the pane never takes the keyboard."""
+        mon, s, lay = self._monitor(), self.settings, self.layout
+        pane = Gtk.Window(application=self.app, title="Vinyl menu")
+        pane.set_visual(pane.get_screen().get_rgba_visual())
+        pane.set_app_paintable(True)
+        css = Gtk.CssProvider()
+        css.load_from_data(b"window { background-color: transparent; }")
+        pane.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        GtkLayerShell.init_for_window(pane)
+        GtkLayerShell.set_namespace(pane, NAMESPACE + "-menu")
+        GtkLayerShell.set_layer(pane, GtkLayerShell.Layer.OVERLAY)  # above the record, wherever it sits
+        for edge in (GtkLayerShell.Edge.TOP, GtkLayerShell.Edge.BOTTOM,
+                     GtkLayerShell.Edge.LEFT, GtkLayerShell.Edge.RIGHT):
+            GtkLayerShell.set_anchor(pane, edge, True)
+        GtkLayerShell.set_exclusive_zone(pane, -1)
+        if hasattr(GtkLayerShell, "set_keyboard_mode"):
+            GtkLayerShell.set_keyboard_mode(pane, GtkLayerShell.KeyboardMode.NONE)
+        gdk_monitor = _gdk_monitor(mon)
+        if gdk_monitor:
+            GtkLayerShell.set_monitor(pane, gdk_monitor)
+        spot = Gtk.EventBox()
+        pane.add(spot)
+
+        pop = Gtk.Popover(relative_to=spot, modal=True)
+        pop.get_style_context().add_class("menu")
+        box = self._menu_contents(pop)
+        pop.add(box)
+        box.show_all()
+        where = Gdk.Rectangle()  # the click, on the pane (it spans the monitor the record is on)
+        at = (event.x, event.y) if event else (lay.cx, lay.cy)
+        where.x, where.y = round(s["x"] + at[0]), round(s["y"] + at[1])
+        where.width = where.height = 1
+        pop.set_pointing_to(where)
+        pop.set_position(Gtk.PositionType.BOTTOM)
+        pop.connect("closed", self._menu_closed)
+        # a click off the menu lands on the pane: the modal popover closes on it
+        spot.connect("button-press-event", lambda *_: pop.popdown() or True)
+        self._menu_open = True
+        self._menu, self._menu_pane = pop, pane
+        pane.show_all()
+        GLib.idle_add(lambda: (pop.popup(), False)[1])  # once the pane is on screen
 
     def _menu_contents(self, pop):
         s, sp = self.settings, self.player
@@ -1054,7 +1128,8 @@ class Overlay:
     def _menu_closed(self, pop):
         self._menu_open = False
         self._update_input()
-        GLib.idle_add(lambda: (pop.destroy(), False)[1])
+        pane, self._menu_pane = self._menu_pane, None
+        GLib.idle_add(lambda: (pop.destroy(), pane and pane.destroy(), False)[2])
 
     def _menu_watch(self):
         """Clicks outside the overlay never reach it, so close the menu once the
@@ -1158,8 +1233,29 @@ def _gdk_monitor(mon):
     return None
 
 
+def _log_to_file():
+    """Started in the background (by the watcher or the desktop), Vinyl has
+    nowhere to print: what it would print goes to a log instead, so a
+    problem leaves a trace. ~/.local/state/vinyl-visualizer/vinyl.log"""
+    if os.isatty(2):
+        return
+    folder = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                          "vinyl-visualizer")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "vinyl.log")
+        if os.path.exists(path) and os.path.getsize(path) > 1_000_000:
+            os.replace(path, path + ".old")
+        log = open(path, "a", buffering=1, encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    log.write(f"--- vinyl started {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    sys.stdout = sys.stderr = log
+
+
 def main():
     args = parser().parse_args()  # --help and bad options are handled here, before the app starts
+    _log_to_file()
     if args.with_spotify:  # hand over to the small watcher, freeing everything loaded here
         follow = os.path.join(os.path.dirname(os.path.abspath(__file__)), "follow.py")
         os.execv(sys.executable, [sys.executable, follow, "--player", args.player,

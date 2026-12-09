@@ -37,6 +37,7 @@ DEFAULTS = {
     "rpm": 8.0,
     "visualizer": 0.4,        # spectrum ring strength; 0 turns it off
     "pulse": 0.5,             # how much the record swells with the beat; 0 turns it off
+    "beat_bounce": 0.35,      # a bounce on every beat, while the song has a steady tempo; 0: off
     "sync_offset": 0,         # ms on top of the automatic output-latency delay (+ shows later)
     "follow": "hits",         # what the pulse follows: "hits", or "notes" (every note of the lead)
     "follow_tracks": {},      # per-song choice: track id -> "hits" or "notes"

@@ -22,7 +22,7 @@ from audio import Analyzer, display_delay
 from desktop import native
 from desktop.player import open_player
 from desktop.prefs import Prefs
-from disc import ARM_REST, PULSE_MAX, Disc, Layout, View, arm_angle
+from disc import ARM_REST, HIT_BOOST, PULSE_MAX, SWELL_MAX, Disc, Layout, View, arm_angle
 
 CENTER = 0.3                    # the click-to-pause area, in record radii
 MIN_SIZE, MAX_SIZE = 120, 1400
@@ -288,13 +288,14 @@ class Overlay(QWidget):
         delay = display_delay(self.capture.output_latency, s["sync_offset"] / 1000)
         self.analyzer.mode = self._follow()
         self.analyzer.vocals_first = s["vocals_first"]
+        self.analyzer.beat = s["beat_bounce"]
         self.analyzer.process(self.capture, now, lookahead=delay > 0.06)
         # Only while the music app plays: paused, any sound is someone else's
         # (a video in the browser, say), unless it's set to hear everything.
         listening = sp.playing or self.capture.source == "system"
         self.live = _ease(self.live, 1.0 if listening else 0.0, dt, 0.2)
         v.bands = self.analyzer.levels_at(now - delay) * self.live
-        v.scale = 1.0 + PULSE_MAX * s["pulse"] * self.analyzer.pulse_at(now - delay) * self.live
+        v.scale = 1.0 + PULSE_MAX * s["pulse"] * self.analyzer.pulse_at(now - delay, HIT_BOOST) * self.live
 
         show_info = {"always": 1.0, "hover": float(self.over_record), "off": 0.0}[s["track_info"]]
         self.info = _ease(self.info, show_info, dt, 0.15)
@@ -371,7 +372,7 @@ class Overlay(QWidget):
             return
         pos = self.mapFromGlobal(QCursor.pos())
         reach = self.lay.reach(pos.x(), pos.y())
-        room = 1 + PULSE_MAX * self.settings["pulse"]  # it may be swollen with the beat
+        room = 1 + SWELL_MAX * self.settings["pulse"]  # it may be swollen with the beat
         shown = self.view.opacity > 0.05
         take = shown and (reach <= room or self._press is not None or self._menu_open)
         if self._through != (not take):
